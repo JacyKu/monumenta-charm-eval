@@ -702,6 +702,7 @@ namespace mtce
 
         // Build a good initial incumbent with a few greedy strategies.
         greedy_candidate best_greedy;
+        best_greedy.options.fill(-1);
         for (int strategy = 0; strategy < 3; strategy++)
         {
             auto candidate = run_greedy(options, groups, compact_weights, n_abilities, config.max_cp, strategy);

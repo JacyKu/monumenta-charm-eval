@@ -1,6 +1,6 @@
 import http from "node:http";
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir, availableParallelism } from "node:os";
@@ -17,6 +17,9 @@ const JOB_RETENTION_MS = parseEnvInt("JOB_RETENTION_MS", 60 * 60 * 1000, 60 * 10
 const MAX_JOBS = parseEnvInt("MAX_JOBS", 500, 10, 10000);
 const MAX_QUEUED_JOBS = parseEnvInt("MAX_QUEUED_JOBS", 100, 1, 10000);
 const API_KEY = process.env.MTCE_API_KEY ?? "";
+if (API_KEY.length < 16) {
+    throw new Error("MTCE_API_KEY must be set to a secret of at least 16 characters");
+}
 const NAIVE_ACTIVE_CHARM_LIMIT = 100;
 
 const ALLOWED_ALGORITHMS = ["naive", "fast"] as const;
@@ -33,6 +36,15 @@ function parseEnvInt(name: string, fallback: number, min: number, max: number): 
         throw new Error(`${name} must be an integer between ${min} and ${max}`);
     }
     return value;
+}
+
+function isAuthorized(req: http.IncomingMessage): boolean {
+    const header = req.headers.authorization;
+    if (typeof header !== "string") return false;
+    const provided = Buffer.from(header);
+    const expected = Buffer.from(`Bearer ${API_KEY}`);
+    if (provided.length !== expected.length) return false;
+    return timingSafeEqual(provided, expected);
 }
 
 function resolveBinary(): string {
@@ -133,7 +145,7 @@ function parseRequest(body: unknown, compareMode: boolean): EvalRequest {
     if (!isObject(body.weights)) {
         throw new ApiError(400, "weights must be an object of effect_name -> integer weight");
     }
-    const weights: Record<string, string> = {};
+    const weights: Record<string, string> = Object.create(null) as Record<string, string>;
     for (const [name, rawValue] of Object.entries(body.weights)) {
         if (!/^[A-Za-z0-9_]+$/.test(name)) {
             throw new ApiError(400, `invalid effect name: ${name}`);
@@ -346,7 +358,7 @@ function resultJson(algorithm: Algorithm, request: EvalRequest, result: MtceResu
 async function executeCompare(request: EvalRequest): Promise<Record<string, unknown>> {
     const activeCharms = countActiveCharms(request);
     const results: Record<string, unknown> = {};
-    let anyResult = false;
+    let comparedCount = 0;
     let allEqual = true;
     let firstUtility: string | null = null;
 
@@ -366,13 +378,13 @@ async function executeCompare(request: EvalRequest): Promise<Record<string, unkn
         } else if (firstUtility !== result.utility) {
             allEqual = false;
         }
-        anyResult = true;
+        comparedCount += 1;
     }
 
     return {
         active_charms: activeCharms,
         results,
-        match: anyResult && allEqual,
+        match: comparedCount >= 2 ? allEqual : null,
         ...(firstUtility === null ? {} : { utility_string: firstUtility }),
     };
 }
@@ -403,8 +415,11 @@ function queuedCount(): number {
 
 function publicPrefix(req: http.IncomingMessage): string {
     const raw = req.headers["x-forwarded-prefix"];
-    if (typeof raw !== "string" || !raw.startsWith("/")) return "";
-    return raw.replace(/\/+$/, "");
+    if (typeof raw !== "string" || !raw.startsWith("/") || raw.startsWith("//")) return "";
+    if (!/^\/[A-Za-z0-9._~\/-]*$/.test(raw)) return "";
+    const trimmed = raw.replace(/\/+$/, "");
+    if (trimmed.includes("//") || trimmed.split("/").includes("..")) return "";
+    return trimmed;
 }
 
 function jobStatusJson(job: JobRecord, prefix = ""): Record<string, unknown> {
@@ -487,7 +502,6 @@ function healthJson(): Record<string, unknown> {
         algorithms: [...ALLOWED_ALGORITHMS],
         default_algorithm: "fast",
         binary: {
-            path: MTCE_BIN,
             available: existsSync(MTCE_BIN),
         },
         threads_default: DEFAULT_THREADS,
@@ -585,12 +599,19 @@ async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
 const server = http.createServer(async (req, res) => {
     const started = performance.now();
     const method = req.method ?? "GET";
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
-    const path = url.pathname;
-    const prefix = publicPrefix(req);
+    let path = req.url ?? "/";
     let status = 500;
 
     try {
+        let url: URL;
+        try {
+            url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+        } catch {
+            throw new ApiError(400, "invalid request URL");
+        }
+        path = url.pathname;
+        const prefix = publicPrefix(req);
+
         if (method === "OPTIONS") {
             status = 204;
             res.writeHead(status, {
@@ -602,7 +623,7 @@ const server = http.createServer(async (req, res) => {
             return;
         }
 
-        if (API_KEY.length > 0 && path !== "/health" && req.headers.authorization !== `Bearer ${API_KEY}`) {
+        if (path !== "/health" && !isAuthorized(req)) {
             throw new ApiError(401, "missing or invalid bearer token");
         }
 
@@ -681,7 +702,10 @@ const server = http.createServer(async (req, res) => {
 
         throw new ApiError(404, "not found");
     } catch (error) {
-        const apiError = error instanceof ApiError ? error : new ApiError(500, error instanceof Error ? error.message : "internal error");
+        if (!(error instanceof ApiError)) {
+            console.error(error);
+        }
+        const apiError = error instanceof ApiError ? error : new ApiError(500, "internal server error");
         status = apiError.status;
         if (!res.headersSent) {
             sendJson(res, status, { ok: false, error: apiError.message });

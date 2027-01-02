@@ -113,6 +113,12 @@ namespace mtce
 
             auto entries = split_string_view(values, ':');
 
+            if (entries.size() != index_map.size())
+            {
+                std::println(std::cerr, "malformed charm data on line {}: expected {} values, got {}", line_no, index_map.size(), entries.size());
+                std::exit(-1);
+            }
+
             for (size_t i = 0; i < index_map.size(); i++)
             {
                 instance.charm_data.at(index_map[i]) = read_charm_val<float>(line_no, entries[i]);

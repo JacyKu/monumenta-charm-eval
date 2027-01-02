@@ -34,9 +34,13 @@ By default it listens on `0.0.0.0:8787` and calls `./mtce` (or `./mtce.exe` on W
 | `JOB_RETENTION_MS` | `3600000` | How long completed/failed jobs stay retrievable. |
 | `MAX_JOBS` | `500` | Maximum retained jobs. |
 | `MAX_QUEUED_JOBS` | `100` | Maximum queued jobs before `429`. |
-| `MTCE_API_KEY` | unset | If set, all endpoints except `/health` require `Authorization: Bearer <key>`. |
+| `MTCE_API_KEY` | required | Secret of at least 16 characters. All endpoints except `/health` require `Authorization: Bearer <key>`. |
 
 Evaluations are processed serially in the background; job endpoints return immediately.
+
+`MTCE_API_KEY` is required; the server refuses to start if it is missing or shorter than 16 characters.
+`GET /health` is public, while every other endpoint requires `Authorization: Bearer <key>`. Bearer
+tokens are compared in constant time.
 
 ## API flow
 
@@ -135,4 +139,6 @@ Same body plus optional:
 
 For datasets with more than 100 active charms, `naive` is skipped automatically unless
 `force_naive: true` is passed, because exhaustive evaluation can take hours on large datasets.
+
+The response's `match` field is `null` unless at least two algorithms actually ran.
 
